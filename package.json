@@ -1,0 +1,40 @@
+{
+  "name": "apishield-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency offline MCP server, CLI, and GitHub Action for contravariant/covariant OpenAPI 3.0/3.1 & Swagger 2.0 breaking-change auditing, raw JSON payload schema diffing, and RFC 8594 Sunset changelog generation.",
+  "type": "module",
+  "license": "MIT",
+  "author": "z121245017-ai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/z121245017-ai/apishield-mcp.git"
+  },
+  "homepage": "https://github.com/z121245017-ai/apishield-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/z121245017-ai/apishield-mcp/issues"
+  },
+  "bin": {
+    "apishield-mcp": "./bin/apishield-mcp.mjs",
+    "apishield-action": "./bin/github-action.mjs"
+  },
+  "main": "./src/mcpServer.mjs",
+  "scripts": {
+    "start": "node ./bin/apishield-mcp.mjs",
+    "test": "node --test ./test/mcp.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "openapi",
+    "swagger",
+    "breaking-changes",
+    "api-diff",
+    "semver",
+    "json-schema",
+    "contract-testing",
+    "github-actions"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

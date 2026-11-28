@@ -1,0 +1,67 @@
+name: 'ApiShield OpenAPI & JSON Contract Breaking-Change Gate'
+description: 'Block breaking OpenAPI 3.0/3.1, Swagger 2.0, and JSON payload changes in pull requests using contravariant/covariant rules with ::error annotations.'
+author: 'z121245017-ai'
+
+branding:
+  icon: 'shield'
+  color: 'red'
+
+inputs:
+  base-file:
+    description: 'Optional explicit baseline OpenAPI/Swagger spec or JSON sample file path to compare against head-file.'
+    required: false
+    default: ''
+  head-file:
+    description: 'Optional explicit candidate OpenAPI/Swagger spec or JSON sample file path to compare against base-file.'
+    required: false
+    default: ''
+  paths:
+    description: 'Newline-, comma-, or space-separated files or directories scanned for OpenAPI/Swagger specs when base-file/head-file are omitted.'
+    required: false
+    default: '.'
+  baseline-ref:
+    description: 'Git revision (such as origin/main or HEAD~1) used to load baseline OpenAPI specs for modified files in pull requests.'
+    required: false
+    default: 'HEAD~1'
+  mode:
+    description: 'Contract comparison mode: auto, openapi, or payload.'
+    required: false
+    default: 'auto'
+  strict-mobile-gate:
+    description: 'When true, blocks HIGH severity hazards (including response enum widening) in addition to CRITICAL hazards.'
+    required: false
+    default: 'true'
+  allow-response-enum-widening:
+    description: 'When true, allows response enum additions when downstream clients handle unknown enum values gracefully.'
+    required: false
+    default: 'false'
+  min-compatibility-score:
+    description: 'Minimum compatibility score (0-100) required to pass the CI gate.'
+    required: false
+    default: '100'
+  ignore:
+    description: 'Comma-separated directory names skipped during workspace OpenAPI file discovery.'
+    required: false
+    default: 'node_modules,.git,dist,build,coverage,vendor,test,tests'
+
+outputs:
+  scanned-files:
+    description: 'Total count of OpenAPI/Swagger or JSON payload contracts compared.'
+  breaking-changes:
+    description: 'Total count of blocking breaking contract hazards detected.'
+  critical-changes:
+    description: 'Total count of CRITICAL breaking contract hazards detected.'
+  high-changes:
+    description: 'Total count of HIGH breaking contract hazards detected.'
+  semver-bump:
+    description: 'Highest recommended Semantic Versioning bump across compared specs (MAJOR, MINOR, or PATCH).'
+  compatibility-score:
+    description: 'Lowest compatibility score (0-100) across compared specs.'
+  passed:
+    description: 'Boolean string ("true" or "false") indicating whether all contracts passed backward-compatibility checks.'
+  report-json:
+    description: 'Structured JSON summary of all contract diffs, findings, and recommended shims.'
+
+runs:
+  using: 'node20'
+  main: 'bin/github-action.mjs'
