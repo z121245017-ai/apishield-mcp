@@ -2,6 +2,10 @@
 
 [![z121245017-ai/apishield-mcp MCP server](https://glama.ai/mcp/servers/z121245017-ai/apishield-mcp/badges/score.svg)](https://glama.ai/mcp/servers/z121245017-ai/apishield-mcp)
 
+> - **Interactive Browser Sandbox (6 Tools, Zero Upload)**: **[https://z121245017-ai.github.io/try/](https://z121245017-ai.github.io/try/)** — Trial companion JSON/BigInt schema, SQL DDL lock, and lockfile DevSecOps engines directly in browser RAM (`connect-src 'none'`).
+> - **Open-Core & Cloud Options**: This MIT repo provides the full local CLI, `stdio` MCP server, and `@v1` GitHub Action; pay-per-call HTTP `x402` (`POST /api/v1/openapi-breaking-diff`, `$0.03` USDC) and air-gapped HTML Pro studios are also available.
+> - **Self-Serve Commercial Checkout**: Explore single offline Pro studios (`$6.90–$9.90`) or the **8-in-1 Offline Developer Suite (`$29.00`)** via Base `USDC` / BSC `USDT` at **[https://z121245017-ai.github.io/try/](https://z121245017-ai.github.io/try/)**.
+
 Zero-dependency, 100% offline **Model Context Protocol (`MCP`) Server**, **CLI**, and **GitHub Action** enabling AI coding agents (Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity) and pull-request CI pipelines to detect breaking API contract changes across **OpenAPI `3.0`/`3.1`**, **Swagger `2.0`**, and **raw Before/After JSON payload samples**.
 
 Built on formal **contravariant request** and **covariant response** variance rules so subtle mobile/mini-program crash vectors (`nullable: false -> true` on responses, widened response enums breaking exhaustive decoders, narrowed request enums, `int64 -> string` wire-type shifts, added required headers, and removed `2xx` status codes) are caught before merge.
