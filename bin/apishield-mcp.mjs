@@ -84,12 +84,16 @@ if (cliIdx !== -1) {
     const headRaw = fs.readFileSync(absHead, 'utf8');
     const diff = diffApiContracts(baseRaw, headRaw, { mode });
     const shouldBlock = diff.counts.critical > 0 || (strict && diff.counts.breaking > 0);
+    const status = shouldBlock ? 'BLOCKED' : diff.requiresManualReview ? 'MANUAL_REVIEW' : 'PASS';
 
     if (jsonOut) {
       console.log(
         JSON.stringify(
           {
-            status: shouldBlock ? 'BLOCKED' : 'PASS',
+            status,
+            verdict: diff.verdict,
+            requiresManualReview: diff.requiresManualReview,
+            reviewIssues: diff.reviewIssues,
             semverRecommendation: diff.semverRecommendation,
             compatibilityScore: diff.compatibilityScore,
             counts: diff.counts,
@@ -102,13 +106,16 @@ if (cliIdx !== -1) {
       );
     } else {
       console.log(
-        `[ApiShield] ${path.basename(absBase)} -> ${path.basename(absHead)} · Status: ${shouldBlock ? 'BLOCKED' : 'PASS'} · SemVer: ${diff.semverRecommendation} · Score: ${diff.compatibilityScore}/100`
+        `[ApiShield] ${path.basename(absBase)} -> ${path.basename(absHead)} · Status: ${status} · SemVer: ${diff.semverRecommendation} · Score: ${diff.compatibilityScore === null ? 'unavailable' : `${diff.compatibilityScore}/100`}`
       );
       for (const f of diff.findings) {
         console.log(`  [${f.severity}] ${f.ruleId} (${f.method} ${f.path} @ ${f.location}): ${f.beforeSummary} -> ${f.afterSummary}`);
       }
+      for (const issue of diff.reviewIssues) {
+        console.log(`  [MANUAL_REVIEW] ${issue.side} ${issue.location}: unresolved reference ${issue.reference}`);
+      }
     }
-    process.exit(shouldBlock ? 2 : 0);
+    process.exit(status === 'PASS' ? 0 : 2);
   } catch (err) {
     console.error(err?.message || String(err));
     process.exit(1);

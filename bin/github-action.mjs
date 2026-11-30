@@ -147,7 +147,7 @@ function writeGitHubOutput(outputFile, kvMap) {
 function writeStepSummary(summaryFile, report) {
   if (!summaryFile) return;
   const md = [];
-  md.push(`## ApiShield Contract Compatibility Gate (${report.passed ? 'PASSED' : 'BLOCKED'})`);
+  md.push(`## ApiShield Contract Compatibility Gate (${report.verdict})`);
   md.push('');
   md.push('| Metric | Value |');
   md.push('| :--- | ---: |');
@@ -155,7 +155,10 @@ function writeStepSummary(summaryFile, report) {
   md.push(`| Blocking Breaking Hazards | ${report.breakingChanges} |`);
   md.push(`| CRITICAL / HIGH Hazards | ${report.criticalChanges} / ${report.highChanges} |`);
   md.push(`| Recommended SemVer Bump | \`${report.semverBump}\` |`);
-  md.push(`| Lowest Compatibility Score | \`${report.compatibilityScore}/100\` |`);
+  md.push(`| Lowest Compatibility Score | ${report.compatibilityScore === null ? 'Unavailable' : `${report.compatibilityScore}/100`} |`);
+  if (report.reviewIssues.length) {
+    md.push('| Manual review issues | ' + report.reviewIssues.length + ' |');
+  }
   md.push('');
 
   if (report.findings.length > 0) {
@@ -272,12 +275,23 @@ export function runGitHubAction({
   let highChanges = 0;
   let highestSemver = 'PATCH';
   let lowestScore = 100;
+  const reviewIssues = [];
   const allBlockingFindings = [];
   const annotations = [];
 
   for (const pair of pairsToCompare) {
     scannedFiles += 1;
     const diff = diffApiContracts(pair.baseRaw, pair.headRaw, { mode });
+    for (const issue of diff.reviewIssues) {
+      reviewIssues.push({ file: pair.relFile, ...issue });
+      annotations.push(formatGitHubError({
+        file: pair.relFile,
+        line: 1,
+        col: 1,
+        title: 'ApiShield Manual Review',
+        message: `Unresolved ${issue.side} reference at ${issue.location}: ${issue.reference}`,
+      }));
+    }
     const filtered = diff.findings.filter((f) => {
       if (
         allowResponseEnumWidening &&
@@ -320,15 +334,23 @@ export function runGitHubAction({
     }
   }
 
-  const shouldFail = allBlockingFindings.length > 0 || lowestScore < minScore;
+  const shouldBlock = allBlockingFindings.length > 0 || lowestScore < minScore;
+  const requiresManualReview = reviewIssues.length > 0;
+  const verdict = shouldBlock ? 'BLOCKED' : requiresManualReview ? 'INCONCLUSIVE' : 'PASSED';
+  const semverBump = requiresManualReview && highestSemver !== 'MAJOR' ? 'MANUAL_REVIEW' : highestSemver;
+  const compatibilityScore = requiresManualReview ? null : lowestScore;
   const report = {
-    passed: !shouldFail,
+    passed: verdict === 'PASSED',
+    verdict,
+    requiresManualReview,
+    reviewStatus: requiresManualReview ? 'MANUAL_REVIEW' : null,
+    reviewIssues,
     scannedFiles,
     breakingChanges: allBlockingFindings.length,
     criticalChanges,
     highChanges,
-    semverBump: highestSemver,
-    compatibilityScore: lowestScore,
+    semverBump,
+    compatibilityScore,
     findings: allBlockingFindings,
   };
 
@@ -339,9 +361,7 @@ export function runGitHubAction({
       stdout.write(`${ann}\n`);
     }
     stdout.write(
-      `[ApiShield Action] Compared ${scannedFiles} contract(s): ${allBlockingFindings.length} blocking breaking change(s) (${criticalChanges} CRITICAL, ${highChanges} HIGH), SemVer=${highestSemver}, Score=${lowestScore}/100 -> ${
-        report.passed ? 'PASS' : 'BLOCKED'
-      }\n`
+      `[ApiShield Action] Compared ${scannedFiles} contract(s): ${allBlockingFindings.length} blocking breaking change(s) (${criticalChanges} CRITICAL, ${highChanges} HIGH), SemVer=${semverBump}, Score=${compatibilityScore === null ? 'unavailable' : `${compatibilityScore}/100`} -> ${verdict}${requiresManualReview ? ' · MANUAL_REVIEW' : ''}\n`
     );
   }
 
@@ -350,14 +370,14 @@ export function runGitHubAction({
     'breaking-changes': String(allBlockingFindings.length),
     'critical-changes': String(criticalChanges),
     'high-changes': String(highChanges),
-    'semver-bump': highestSemver,
-    'compatibility-score': String(lowestScore),
+    'semver-bump': semverBump,
+    'compatibility-score': String(compatibilityScore ?? ''),
     passed: String(report.passed),
     'report-json': JSON.stringify(report),
   });
   writeStepSummary(env.GITHUB_STEP_SUMMARY, report);
 
-  return shouldFail ? 1 : 0;
+  return report.passed ? 0 : 1;
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

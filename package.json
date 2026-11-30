@@ -20,7 +20,7 @@
   "main": "./src/mcpServer.mjs",
   "scripts": {
     "start": "node ./bin/apishield-mcp.mjs",
-    "test": "node --test ./test/mcp.test.mjs"
+    "test": "node --test ./test/mcp.test.mjs ./test/contract-review.test.mjs"
   },
   "keywords": [
     "mcp",

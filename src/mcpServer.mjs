@@ -298,6 +298,9 @@ export async function executeTool(toolName, args = {}) {
       semverRecommendation: diff.semverRecommendation,
       verdict: diff.verdict,
       compatibilityScore: diff.compatibilityScore,
+      requiresManualReview: diff.requiresManualReview,
+      reviewStatus: diff.reviewStatus,
+      reviewIssues: diff.reviewIssues,
       counts: diff.counts,
       topHazard: diff.topHazard,
       findings: diff.findings,
@@ -370,6 +373,9 @@ export async function executeTool(toolName, args = {}) {
       semverRecommendation: diff.semverRecommendation,
       verdict: diff.verdict,
       compatibilityScore: diff.compatibilityScore,
+      requiresManualReview: diff.requiresManualReview,
+      reviewStatus: diff.reviewStatus,
+      reviewIssues: diff.reviewIssues,
       counts: diff.counts,
       sunsetDate: diff.findings.length > 0 ? sunsetDate : null,
       rfc8594Headers,
@@ -420,19 +426,27 @@ export async function executeTool(toolName, args = {}) {
 
     const criticalCount = filteredFindings.filter((f) => f.severity === 'CRITICAL').length;
     const highCount = filteredFindings.filter((f) => f.severity === 'HIGH').length;
-    const adjustedScore = Math.max(0, Math.min(100, 100 - (criticalCount * 26 + highCount * 16)));
+    const adjustedScore = diff.requiresManualReview
+      ? null
+      : Math.max(0, Math.min(100, 100 - (criticalCount * 26 + highCount * 16)));
     const blockingFindings = filteredFindings.filter(
       (f) => f.severity === 'CRITICAL' || (strictMobileGate && f.severity === 'HIGH')
     );
 
-    const passed = blockingFindings.length === 0 && adjustedScore >= minScore;
+    const passed = !diff.requiresManualReview && blockingFindings.length === 0 && adjustedScore >= minScore;
     const effectiveSemver =
-      filteredFindings.length > 0 ? 'MAJOR' : diff.nonBreakingChanges.length > 0 ? 'MINOR' : 'PATCH';
+      filteredFindings.length > 0 ? 'MAJOR' : diff.requiresManualReview ? 'MANUAL_REVIEW' : diff.nonBreakingChanges.length > 0 ? 'MINOR' : 'PATCH';
+    let gateVerdict = 'BLOCK_BREAKING_CHANGES';
+    if (passed) gateVerdict = 'PASS_BACKWARD_COMPATIBLE';
+    else if (blockingFindings.length === 0 && diff.requiresManualReview) gateVerdict = 'MANUAL_REVIEW';
 
     return {
       passed,
       exitCode: passed ? 0 : 2,
-      gateVerdict: passed ? 'PASS_BACKWARD_COMPATIBLE' : 'BLOCK_BREAKING_CHANGES',
+      gateVerdict,
+      requiresManualReview: diff.requiresManualReview,
+      reviewStatus: diff.reviewStatus,
+      reviewIssues: diff.reviewIssues,
       strictMobileGate,
       allowResponseEnumWidening,
       compatibilityScore: adjustedScore,

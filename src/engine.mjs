@@ -55,6 +55,20 @@ export const BREAKING_RULES_CATALOG = [
     variance: 'ENDPOINT_CONTRACT',
     labelZh: '公开接口新增鉴权锁死或删除既有 2xx 成功状态码',
     labelEn: 'New Auth Requirement on Public Route or Existing 2xx Success Status Removed'
+  },
+  {
+    ruleId: 'STRING_MAX_LENGTH_INCOMPATIBLE',
+    defaultSeverity: 'CRITICAL',
+    variance: 'SCHEMA_TYPE_SAFETY',
+    labelZh: '字符串最大长度变更导致请求或响应不兼容',
+    labelEn: 'Incompatible String Maximum Length'
+  },
+  {
+    ruleId: 'MEDIA_TYPE_REMOVED',
+    defaultSeverity: 'CRITICAL',
+    variance: 'ENDPOINT_CONTRACT',
+    labelZh: '移除既有请求或响应媒体类型',
+    labelEn: 'Previously Declared Media Type Removed'
   }
 ];
 
@@ -334,12 +348,92 @@ export function resolveJsonPointer(rootDoc, pointer) {
 
   let cur = rootDoc;
   for (const seg of parts) {
-    if (cur === null || typeof cur !== 'object' || !(seg in cur)) {
+    if (cur === null || typeof cur !== 'object' || !Object.hasOwn(cur, seg)) {
       return null;
     }
     cur = cur[seg];
   }
   return cur;
+}
+
+function resolveReferencedObject(raw, rootDoc) {
+  let current = raw;
+  const refs = new Set();
+  while (current && typeof current.$ref === 'string') {
+    if (refs.has(current.$ref)) return null;
+    refs.add(current.$ref);
+    current = resolveJsonPointer(rootDoc, current.$ref);
+  }
+  return current && typeof current === 'object' ? current : null;
+}
+
+function redactReference(reference) {
+  const cleaned = reference.replace(/[\u0000-\u001F\u007F]/g, '');
+  const hashIndex = cleaned.indexOf('#');
+  const rawBase = hashIndex < 0 ? cleaned : cleaned.slice(0, hashIndex);
+  const rawFragment = hashIndex < 0 ? '' : cleaned.slice(hashIndex);
+  const fragment = /^#[A-Za-z0-9_./%~:-]*$/.test(rawFragment) ? rawFragment : '';
+  const base = rawBase.split('?', 1)[0];
+  if (!/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(base)) return base + fragment;
+  try {
+    const url = new URL(base, 'https://example.invalid/');
+    if (!['http:', 'https:'].includes(url.protocol)) return `${url.protocol}[redacted]${fragment}`;
+    url.username = '';
+    url.password = '';
+    const rendered = url.href;
+    return (/^[\\/]{2}/.test(base) ? rendered.slice(url.protocol.length) : rendered) + fragment;
+  } catch {
+    return `[invalid external reference]${fragment}`;
+  }
+}
+
+function escapeReviewMarkdown(value) {
+  return String(value)
+    .replace(/[\r\n]+/g, ' ')
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replace(/[\\`*_{}\[\]#!|()]/g, '\\$&');
+}
+
+// Trace only references reachable from documented paths. Do not resolve external URLs
+// or mistake arbitrary example/default data for schema references.
+function inspectReferences(doc) {
+  const issues = [];
+  const visited = new WeakSet();
+  const dataKeys = new Set(['example', 'examples', 'default', 'enum', 'const']);
+  const namedEntryMaps = new Set([
+    'properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions',
+    'responses', 'content', 'headers', 'encoding', 'links', 'callbacks'
+  ]);
+  const walk = (node, location, namedEntries = false) => {
+    if (!node || typeof node !== 'object' || visited.has(node)) return;
+    visited.add(node);
+    if (!namedEntries && typeof node.$ref === 'string') {
+      const reference = node.$ref;
+      const target = resolveJsonPointer(doc, reference);
+      if (target === null) {
+        issues.push({ reason: 'UNRESOLVED_REFERENCE', location, reference: redactReference(reference) });
+      } else {
+        walk(target, reference);
+      }
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (!namedEntries && (dataKeys.has(key) || key.startsWith('x-'))) continue;
+      const segment = key.replace(/~/g, '~0').replace(/\//g, '~1');
+      walk(value, `${location}/${segment}`, !namedEntries && namedEntryMaps.has(key));
+    }
+  };
+  walk(doc.paths, '#/paths', true);
+  return issues;
+}
+
+function stringMaxLength(schema) {
+  return Number.isInteger(schema?.maxLength) && schema.maxLength >= 0 ? schema.maxLength : undefined;
+}
+
+function intersectMaxLengths(left, right) {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return Math.min(left, right);
 }
 
 /**
@@ -380,6 +474,7 @@ export function resolveAndNormalizeSchema(rawSchema, rootDoc, visitedRefs = new 
     // Support OpenAPI 3.1 sibling keywords next to $ref (e.g. nullable / description / default)
     return {
       ...resolvedBase,
+      maxLength: intersectMaxLengths(resolvedBase.maxLength, stringMaxLength(working)),
       nullable: Boolean(resolvedBase.nullable || working.nullable),
       default: working.default !== undefined ? working.default : resolvedBase.default
     };
@@ -391,10 +486,14 @@ export function resolveAndNormalizeSchema(rawSchema, rootDoc, visitedRefs = new 
     const mergedReq = new Set();
     let baseType = 'object';
     let nullable = Boolean(working.nullable);
+    let maxLength = stringMaxLength(working);
+    let unresolvedRef;
     for (const sub of working.allOf) {
       const normSub = resolveAndNormalizeSchema(sub, rootDoc, refChain);
       if (normSub.type && normSub.type !== 'any') baseType = normSub.type;
       if (normSub.nullable) nullable = true;
+      maxLength = intersectMaxLengths(maxLength, normSub.maxLength);
+      unresolvedRef ??= normSub.$unresolvedRef;
       for (const [k, v] of Object.entries(normSub.properties || {})) {
         mergedProps[k] = v;
       }
@@ -403,6 +502,8 @@ export function resolveAndNormalizeSchema(rawSchema, rootDoc, visitedRefs = new 
     return {
       type: baseType,
       format: working.format || undefined,
+      maxLength,
+      ...(unresolvedRef === undefined ? {} : { $unresolvedRef: unresolvedRef }),
       nullable,
       properties: mergedProps,
       required: [...mergedReq],
@@ -424,6 +525,7 @@ export function resolveAndNormalizeSchema(rawSchema, rootDoc, visitedRefs = new 
       const inner = resolveAndNormalizeSchema(nonNullBranches[0], rootDoc, refChain);
       return {
         ...inner,
+        maxLength: intersectMaxLengths(inner.maxLength, stringMaxLength(working)),
         nullable: Boolean(inner.nullable || hasNullBranch || working.nullable),
         default: working.default !== undefined ? working.default : inner.default
       };
@@ -471,6 +573,7 @@ export function resolveAndNormalizeSchema(rawSchema, rootDoc, visitedRefs = new 
   return {
     type: String(normType),
     format: working.format ? String(working.format) : undefined,
+    maxLength: stringMaxLength(working),
     nullable,
     enum: enumValues,
     properties,
@@ -600,17 +703,22 @@ function mergeInferredSampleSchemas(schemas) {
   };
 }
 
-function extractPreferredMediaSchema(contentObj, rootDoc) {
-  if (!contentObj || typeof contentObj !== 'object') return null;
-  const keys = Object.keys(contentObj);
-  if (keys.length === 0) return null;
+function normalizeMediaSchemas(contentObj, rootDoc) {
+  const media = new Map();
+  if (!contentObj || typeof contentObj !== 'object') return media;
+  for (const [key, entry] of Object.entries(contentObj)) {
+    media.set(key.toLowerCase(), entry?.schema ? resolveAndNormalizeSchema(entry.schema, rootDoc) : null);
+  }
+  return media;
+}
+
+function preferredMediaKey(media) {
+  const keys = [...media.keys()];
   const preferredKey =
-    keys.find((k) => k.toLowerCase() === 'application/json') ||
-    keys.find((k) => k.toLowerCase().includes('json')) ||
+    keys.find((k) => k === 'application/json') ||
+    keys.find((k) => k.includes('json')) ||
     keys[0];
-  const media = contentObj[preferredKey];
-  if (!media || typeof media !== 'object' || !media.schema) return null;
-  return resolveAndNormalizeSchema(media.schema, rootDoc);
+  return preferredKey;
 }
 
 function normalizeSecurityArray(secList) {
@@ -734,14 +842,27 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
   const isSwagger2 = Boolean(doc.swagger && String(doc.swagger).startsWith('2'));
   const rootSecurity = normalizeSecurityArray(doc.security);
   const operations = new Map();
+  const unresolvedPaths = new Set();
+  const reviewIssues = inspectReferences(doc);
   const pathsObj = doc.paths && typeof doc.paths === 'object' ? doc.paths : {};
+  const normalizeReferenceObject = (raw, location) => {
+    const resolved = resolveReferencedObject(raw, doc);
+    if (!resolved && typeof raw?.$ref === 'string') {
+      const reference = redactReference(raw.$ref);
+      if (!reviewIssues.some((issue) => issue.reference === reference)) {
+        reviewIssues.push({ reason: 'UNRESOLVED_REFERENCE', location, reference });
+      }
+    }
+    return resolved;
+  };
 
   for (const [routePath, pathItemRaw] of Object.entries(pathsObj)) {
     if (!pathItemRaw || typeof pathItemRaw !== 'object') continue;
-    const pathItem =
-      typeof pathItemRaw.$ref === 'string'
-        ? resolveJsonPointer(doc, pathItemRaw.$ref) || pathItemRaw
-        : pathItemRaw;
+    const pathItem = normalizeReferenceObject(pathItemRaw, routePath);
+    if (!pathItem) {
+      unresolvedPaths.add(routePath);
+      continue;
+    }
 
     const pathParams = Array.isArray(pathItem.parameters) ? pathItem.parameters : [];
 
@@ -757,12 +878,14 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
       const rawParamsList = [...pathParams, ...(Array.isArray(op.parameters) ? op.parameters : [])];
       let swaggerBodySchema = null;
       let swaggerBodyRequired = false;
+      let unresolvedParameters = false;
       const swaggerFormProps = {};
       const swaggerFormReq = [];
 
       for (const pRaw of rawParamsList) {
         if (!pRaw || typeof pRaw !== 'object') continue;
-        const p = typeof pRaw.$ref === 'string' ? resolveJsonPointer(doc, pRaw.$ref) || pRaw : pRaw;
+        const p = normalizeReferenceObject(pRaw, `${opKey} parameter`);
+        if (!p) unresolvedParameters = true;
         if (!p || !p.name || !p.in) continue;
 
         if (isSwagger2 && p.in === 'body') {
@@ -793,16 +916,17 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
 
       // Normalize Request Body
       let requestBody = null;
+      let unresolvedRequestBody = false;
       if (op.requestBody) {
-        const rb =
-          typeof op.requestBody.$ref === 'string'
-            ? resolveJsonPointer(doc, op.requestBody.$ref) || op.requestBody
-            : op.requestBody;
-        const rbSchema = extractPreferredMediaSchema(rb.content, doc);
-        if (rbSchema) {
+        const rb = normalizeReferenceObject(op.requestBody, `${opKey} requestBody`);
+        if (!rb) {
+          unresolvedRequestBody = true;
+        } else {
+          const media = normalizeMediaSchemas(rb.content, doc);
           requestBody = {
             required: Boolean(rb.required),
-            schema: rbSchema
+            schema: media.get(preferredMediaKey(media)) || null,
+            media
           };
         }
       } else if (swaggerBodySchema) {
@@ -828,22 +952,20 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
       for (const [statusCodeRaw, resObjRaw] of Object.entries(rawResponses)) {
         if (!resObjRaw || typeof resObjRaw !== 'object') continue;
         const statusCode = String(statusCodeRaw);
-        const resObj =
-          typeof resObjRaw.$ref === 'string'
-            ? resolveJsonPointer(doc, resObjRaw.$ref) || resObjRaw
-            : resObjRaw;
-
-        let resSchema = null;
-        if (resObj.content) {
-          resSchema = extractPreferredMediaSchema(resObj.content, doc);
-        } else if (resObj.schema) {
-          resSchema = resolveAndNormalizeSchema(resObj.schema, doc);
-        }
+        const resObj = normalizeReferenceObject(resObjRaw, `${opKey} response ${statusCode}`);
+        const media = normalizeMediaSchemas(resObj?.content, doc);
+        const resSchema = media.size > 0
+          ? media.get(preferredMediaKey(media))
+          : resObj?.schema
+            ? resolveAndNormalizeSchema(resObj.schema, doc)
+            : null;
 
         responses.set(statusCode, {
           status: statusCode,
-          description: resObj.description ? String(resObj.description) : '',
-          schema: resSchema
+          description: resObj?.description ? String(resObj.description) : '',
+          schema: resSchema,
+          media: isSwagger2 ? undefined : media,
+          unresolved: !resObj
         });
       }
 
@@ -857,7 +979,9 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
         summary: op.summary ? String(op.summary) : '',
         security: effectiveSecurity,
         parameters: mergedParams,
+        unresolvedParameters,
         requestBody,
+        unresolvedRequestBody,
         responses
       });
     }
@@ -869,7 +993,9 @@ export function parseAndNormalizeContract(rawInput, modeHint = 'auto') {
     specVersion,
     title: (doc.info && doc.info.title) ? String(doc.info.title) : 'OpenAPI Contract',
     version: (doc.info && doc.info.version) ? String(doc.info.version) : '1.0.0',
-    operations
+    operations,
+    unresolvedPaths,
+    reviewIssues
   };
 }
 
@@ -880,6 +1006,7 @@ function formatSchemaShort(s) {
   if (Array.isArray(s.enum) && s.enum.length > 0) {
     base += `[${s.enum.join(', ')}]`;
   }
+  if (s.maxLength !== undefined) base += ` (maxLength: ${s.maxLength})`;
   if (s.nullable) base += ' | null';
   return base;
 }
@@ -930,6 +1057,12 @@ function areTypesCompatible(oldSchema, newSchema, direction) {
   return { compatible: true };
 }
 
+function maxAllowedStringLength(schema) {
+  const limit = schema.maxLength ?? Infinity;
+  if (!Array.isArray(schema.enum) || schema.enum.length === 0) return limit;
+  return Math.min(limit, schema.enum.reduce((max, value) => Math.max(max, [...value].length), 0));
+}
+
 /**
  * Recursive variance-aware schema comparator.
  * `direction`: `'REQUEST'` (Contravariant) | `'RESPONSE'` (Covariant)
@@ -946,7 +1079,7 @@ function diffSchemas({
   depth = 0
 }) {
   if (!oldSchema || !newSchema || depth > 16) return;
-  if (oldSchema.$circularRef || newSchema.$circularRef) return;
+  if (oldSchema.$circularRef || newSchema.$circularRef || oldSchema.$unresolvedRef || newSchema.$unresolvedRef) return;
 
   const dirTag = direction === 'REQUEST' ? 'REQUEST_CONTRAVARIANT' : 'RESPONSE_COVARIANT';
 
@@ -1040,6 +1173,32 @@ function diffSchemas({
       shimAdviceEn: `Preserve \`${propShort}\` as \`${formatSchemaShort(oldSchema)}\` and emit a parallel \`${propShort}V2\` field during dual-read migration.`
     });
     return;
+  }
+
+  // maxLength counts Unicode code points. Validate against the direction of the contract.
+  if (oldSchema.type === 'string' && newSchema.type === 'string') {
+    const compatible = direction === 'REQUEST'
+      ? maxAllowedStringLength(oldSchema) <= (newSchema.maxLength ?? Infinity)
+      : maxAllowedStringLength(newSchema) <= (oldSchema.maxLength ?? Infinity);
+    if (!compatible) {
+      findings.push({
+        ruleId: 'STRING_MAX_LENGTH_INCOMPATIBLE',
+        severity: 'CRITICAL',
+        breaking: true,
+        direction: dirTag,
+        method,
+        path: routePath,
+        location: locationPath,
+        beforeSummary: formatSchemaShort(oldSchema),
+        afterSummary: formatSchemaShort(newSchema),
+        titleZh: `字段 ${locationPath} 的字符串最大长度变更不兼容`,
+        titleEn: `Incompatible maxLength change at ${locationPath}`,
+        impactZh: direction === 'REQUEST' ? '旧版允许的请求字符串可能被拒绝。' : '新版响应可能超过旧客户端接受的长度。',
+        impactEn: direction === 'REQUEST' ? 'A previously valid request string can be rejected.' : 'A new response string can exceed the previous limit.',
+        shimAdviceZh: '对现有接口保留旧长度约束，或在新契约中发布变更。',
+        shimAdviceEn: 'Preserve the previous length contract for existing callers or version the change.'
+      });
+    }
   }
 
   // 3. Enum Variance Asymmetry Check
@@ -1364,17 +1523,52 @@ function isSecurityTightened(oldSec, newSec) {
   return { tightened: false };
 }
 
-function buildMigrationAndChangelog({ baseContract, headContract, findings, nonBreakingChanges, semverRecommendation }) {
+function compareMediaSchemas(oldMedia, newMedia, context) {
+  const primaryKey = preferredMediaKey(oldMedia);
+  for (const [mediaType, oldSchema] of oldMedia) {
+    const mediaFamily = `${mediaType.split('/')[0]}/*`;
+    const nextKey = [mediaType, mediaFamily, '*/*'].find((key) => newMedia.has(key));
+    const location = mediaType === primaryKey ? context.locationPath : `${context.locationPath}[${mediaType}]`;
+    if (nextKey === undefined) {
+      context.findings.push({
+        ruleId: 'MEDIA_TYPE_REMOVED',
+        severity: 'CRITICAL',
+        breaking: true,
+        direction: context.direction === 'REQUEST' ? 'REQUEST_CONTRAVARIANT' : 'RESPONSE_COVARIANT',
+        method: context.method,
+        path: context.routePath,
+        location: `${context.locationPath}.content[${mediaType}]`,
+        beforeSummary: mediaType,
+        afterSummary: 'media type removed',
+        titleZh: `移除原接口声明的媒体类型 ${mediaType}`,
+        titleEn: `Removed the previously declared media type ${mediaType}`,
+        impactZh: '既有调用方指定的请求或响应格式可能不再可用。',
+        impactEn: 'Existing callers using this request or response format can no longer rely on it.',
+        shimAdviceZh: '继续提供原格式，或通过版本升级迁移。',
+        shimAdviceEn: 'Keep the original media type available or version the change.'
+      });
+      continue;
+    }
+    diffSchemas({ ...context, oldSchema, newSchema: newMedia.get(nextKey), locationPath: location });
+  }
+}
+
+function buildMigrationAndChangelog({ baseContract, headContract, findings, nonBreakingChanges, semverRecommendation, reviewIssues }) {
   const nextSunsetDate = '2027-03-01';
   const shimLinesZh = [];
   const shimLinesEn = [];
 
-  if (findings.length === 0) {
-    shimLinesZh.push('// 当前变更 100% 满足请求逆变与响应协变安全准则，无需额外部署 BFF 兼容垫片或拆分 /v2 路由。');
+  if (reviewIssues.length > 0) {
+    shimLinesZh.push('// MANUAL_REVIEW：契约引用无法核实。请先将引用展开到输入文件中，再重新审计。');
+    shimLinesEn.push('// MANUAL_REVIEW: Contract references could not be verified. Supply bundled specs and rerun.');
+  }
+  if (findings.length === 0 && reviewIssues.length === 0) {
+    shimLinesZh.push('// 本次实现覆盖的规则未检出破坏性变更。');
     shimLinesZh.push(`// 推荐直接按 ${semverRecommendation} 版本号滚动发布。`);
-    shimLinesEn.push('// 100% backward-compatible under contravariant request & covariant response rules.');
-    shimLinesEn.push(`// Safe for direct zero-shim rolling deployment as a ${semverRecommendation} bump.`);
-  } else {
+    shimLinesEn.push('// No breaking changes found by the implemented compatibility rules.');
+    shimLinesEn.push(`// Recommended version bump: ${semverRecommendation}.`);
+  }
+  if (findings.length > 0) {
     shimLinesZh.push(`// ApiShield BFF 向下兼容适配垫片与 Sunset 渐进下线方案（推荐版本跳跃：${semverRecommendation}）`);
     shimLinesZh.push('// 1. 响应头注入 RFC 8594 标准弃用预告，观测存量旧版客户端真实尾流：');
     shimLinesZh.push(`res.setHeader('Deprecation', 'true');`);
@@ -1454,6 +1648,16 @@ function buildMigrationAndChangelog({ baseContract, headContract, findings, nonB
     }
   }
 
+  if (reviewIssues.length > 0) {
+    mdZh.push('', '## MANUAL_REVIEW · 契约需复核', '', '请提供展开引用的规范文件，复核完成前暂勿据此放行。');
+    mdEn.push('', '## MANUAL_REVIEW · Incomplete contract analysis', '', 'Supply bundled specs and rerun before approving the release.');
+    for (const { side, location, reference } of reviewIssues) {
+      const entry = `- ${side} · ${escapeReviewMarkdown(location)} → ${escapeReviewMarkdown(reference)}`;
+      mdZh.push(entry);
+      mdEn.push(entry);
+    }
+  }
+
   return {
     migrationGuide: {
       zh: shimLinesZh.join('\n'),
@@ -1476,11 +1680,17 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
 
   const findings = [];
   const nonBreakingChanges = [];
+  const reviewIssues = [
+    ...(baseContract.reviewIssues ?? []).map((issue) => ({ side: 'base', ...issue })),
+    ...(headContract.reviewIssues ?? []).map((issue) => ({ side: 'head', ...issue }))
+  ];
+  const requiresManualReview = reviewIssues.length > 0;
 
   // Compare every operation in Base against Head
   for (const [opKey, oldOp] of baseContract.operations.entries()) {
     const newOp = headContract.operations.get(opKey);
     if (!newOp) {
+      if (headContract.unresolvedPaths?.has(oldOp.path)) continue;
       findings.push({
         ruleId: 'ENDPOINT_OR_METHOD_REMOVED',
         severity: 'CRITICAL',
@@ -1531,6 +1741,7 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
       const locLabel = `param.${paramId}`;
 
       if (!oldP && newP) {
+        if (oldOp.unresolvedParameters) continue;
         const hasDefault = newP.default !== undefined;
         if (newP.required && !hasDefault) {
           findings.push({
@@ -1605,7 +1816,7 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
     }
 
     // 3. Request Body Check
-    if (!oldOp.requestBody && newOp.requestBody) {
+    if (!oldOp.requestBody && newOp.requestBody && !oldOp.unresolvedRequestBody) {
       if (newOp.requestBody.required) {
         findings.push({
           ruleId: 'REQ_REQUIRED_PARAM_OR_PROP_ADDED',
@@ -1655,7 +1866,7 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
           shimAdviceEn: 'Keep `requestBody.required: false` for v1 callers.'
         });
       }
-      diffSchemas({
+      const requestContext = {
         oldSchema: oldOp.requestBody.schema,
         newSchema: newOp.requestBody.schema,
         direction: 'REQUEST',
@@ -1664,12 +1875,17 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
         locationPath: 'req.body',
         findings,
         nonBreakingChanges
-      });
+      };
+      if (oldOp.requestBody.media && newOp.requestBody.media) {
+        compareMediaSchemas(oldOp.requestBody.media, newOp.requestBody.media, requestContext);
+      } else {
+        diffSchemas(requestContext);
+      }
     }
 
     // 4. Responses Check (2xx Status Removal & Covariant Response Schema Diff)
     for (const [status, oldRes] of oldOp.responses.entries()) {
-      const is2xx = /^2\d\d$/.test(status);
+      const is2xx = /^2(?:\d\d|XX)$/i.test(status);
       const newRes = newOp.responses.get(status);
       if (!newRes) {
         if (is2xx) {
@@ -1694,7 +1910,17 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
         continue;
       }
 
-      if (is2xx && oldRes.schema && newRes.schema) {
+      if (!is2xx || oldRes.unresolved || newRes.unresolved) continue;
+      if (oldRes.media?.size > 0 && newRes.media) {
+        compareMediaSchemas(oldRes.media, newRes.media, {
+          direction: 'RESPONSE',
+          method: oldOp.method,
+          routePath: oldOp.path,
+          locationPath: `res[${status}]`,
+          findings,
+          nonBreakingChanges
+        });
+      } else if (oldRes.schema && newRes.schema) {
         diffSchemas({
           oldSchema: oldRes.schema,
           newSchema: newRes.schema,
@@ -1705,7 +1931,7 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
           findings,
           nonBreakingChanges
         });
-      } else if (is2xx && oldRes.schema && !newRes.schema) {
+      } else if (oldRes.schema && !newRes.schema) {
         findings.push({
           ruleId: 'RES_REQUIRED_PROP_REMOVED_OR_MADE_OPTIONAL',
           severity: 'CRITICAL',
@@ -1729,7 +1955,7 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
 
   // Record newly added endpoints in Head as non-breaking MINOR additions
   for (const [opKey, newOp] of headContract.operations.entries()) {
-    if (!baseContract.operations.has(opKey)) {
+    if (!baseContract.operations.has(opKey) && !baseContract.unresolvedPaths?.has(newOp.path)) {
       nonBreakingChanges.push({
         kind: 'ENDPOINT_ADDED',
         direction: 'ENDPOINT_CONTRACT',
@@ -1751,20 +1977,24 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
   if (breakingCount > 0) {
     semverRecommendation = 'MAJOR';
     verdict = 'BLOCK_RELEASE';
+  } else if (requiresManualReview) {
+    semverRecommendation = 'MANUAL_REVIEW';
+    verdict = 'INCONCLUSIVE';
   } else if (nonBreakingChanges.length > 0) {
     semverRecommendation = 'MINOR';
     verdict = 'READY_MINOR';
   }
 
   const penalty = criticalCount * 26 + highCount * 16;
-  const compatibilityScore = Math.max(0, Math.min(100, 100 - penalty));
+  const compatibilityScore = requiresManualReview ? null : Math.max(0, Math.min(100, 100 - penalty));
 
   const docsOut = buildMigrationAndChangelog({
     baseContract,
     headContract,
     findings,
     nonBreakingChanges,
-    semverRecommendation
+    semverRecommendation,
+    reviewIssues
   });
 
   return {
@@ -1784,12 +2014,16 @@ export function diffApiContracts(baseInput, headInput, options = {}) {
     semverRecommendation,
     verdict,
     compatibilityScore,
+    requiresManualReview,
+    reviewStatus: requiresManualReview ? 'MANUAL_REVIEW' : null,
+    reviewIssues,
     counts: {
       breaking: breakingCount,
       critical: criticalCount,
       high: highCount,
       nonBreaking: nonBreakingChanges.length,
-      total: findings.length
+      total: findings.length,
+      manualReview: reviewIssues.length
     },
     topHazard: findings.length > 0 ? findings[0] : null,
     findings,
